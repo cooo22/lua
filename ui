@@ -1,3 +1,8 @@
+--[[ monimoni: simple glass hub UI (PC + mobile)
+     RightShift = show/hide on PC · round ≡ button on phones
+     Tabs: Main (your features) · Settings (rejoin, destroy)
+     Add features in the MAIN TAB section at the bottom. Loops: use H.loop(seconds, fn), they stop on Destroy. ]]
+
 local G = getgenv and getgenv() or _G
 if G.MoniMoni and G.MoniMoni.Unload then pcall(G.MoniMoni.Unload) end
 local H = {conns = {}, insts = {}, alive = true}
@@ -34,9 +39,9 @@ local WHITE = Color3.new(1, 1, 1)
 local GLASS = 0.1 -- base transparency of the glass (lower = more solid)
 local TOUCH = UIS.TouchEnabled and not UIS.KeyboardEnabled
 local WW, WH = 540, 380 -- window size on PC
-if TOUCH then WW, WH = 420, 276 end -- same shape as the red box (1180x775)
+if TOUCH then WW, WH = 620, 430 end -- same design size as the original hub, so text/cards/tabs look the same
 -- phone layout measured from the screenshot (2340x1080): fractions of the screen
-local BOX = {cx = 1180 / 2340, cy = 622 / 1080, w = 1180 / 2340} -- red box: center + width
+local BOX = {cx = 1187.5 / 2340, cy = 532.5 / 1080, w = 1305 / 2340} -- big window: center + width
 local BTN = {cx = 148 / 2340, cy = 655 / 1080, d = 128 / 2340} -- white circle: center + diameter
 local function face(w) return Font.new("rbxasset://fonts/families/Montserrat.json", w or Enum.FontWeight.Regular) end
 local MED, SEMI, BOLD = Enum.FontWeight.Medium, Enum.FontWeight.SemiBold, Enum.FontWeight.Bold
@@ -193,14 +198,14 @@ conn(UIS.InputBegan, function(i, gp)
 end)
 
 ----------------------------------------------------------------- sidebar + tabs
-local Side = inst("ScrollingFrame", {Position = UDim2.fromOffset(0, 76), Size = UDim2.new(0, 140, 1, -90), BackgroundTransparency = 1, BorderSizePixel = 0,
+local Side = inst("ScrollingFrame", {Position = UDim2.fromOffset(0, 76), Size = UDim2.new(0, TOUCH and 164 or 140, 1, -90), BackgroundTransparency = 1, BorderSizePixel = 0,
 	ScrollBarThickness = 2, ScrollBarImageColor3 = STROKE, CanvasSize = UDim2.new(), AutomaticCanvasSize = Enum.AutomaticSize.Y, ScrollingDirection = Enum.ScrollingDirection.Y}, Win)
 inst("UIListLayout", {Padding = UDim.new(0, 2), SortOrder = Enum.SortOrder.LayoutOrder}, Side)
 inst("UIPadding", {PaddingLeft = UDim.new(0, 16), PaddingRight = UDim.new(0, 6), PaddingBottom = UDim.new(0, 6)}, Side)
 inst("TextLabel", {Text = "MENU", FontFace = face(MED), TextSize = 11, BackgroundTransparency = 1, Size = UDim2.new(1, 0, 0, 26), LayoutOrder = -1,
 	TextXAlignment = Enum.TextXAlignment.Left, TextColor3 = MUTED, TextTransparency = 0.1}, Side)
-divider(Win, UDim2.fromOffset(146, 80), UDim2.new(0, 1, 1, -96), true)
-local Pages = inst("Frame", {Position = UDim2.fromOffset(160, 80), Size = UDim2.new(1, -174, 1, -94), BackgroundTransparency = 1}, Win)
+divider(Win, UDim2.fromOffset(TOUCH and 170 or 146, 80), UDim2.new(0, 1, 1, -96), true)
+local Pages = inst("Frame", {Position = UDim2.fromOffset(TOUCH and 184 or 160, 80), Size = UDim2.new(1, TOUCH and -198 or -174, 1, -94), BackgroundTransparency = 1}, Win)
 
 local UI, El, tabs = {}, {}, {}
 local function paintTabs()
