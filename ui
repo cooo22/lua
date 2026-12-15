@@ -429,6 +429,59 @@ function El:input(text, placeholder, cb)
 	return box
 end
 
+-- scrolling list of tappable rows. cb(name) when a row is tapped.
+-- control: setItems(names, tags) (tags[name] = small right-hand text), select(name, silent), get()
+function El:list(height, cb)
+	self.n += 1
+	local f = card(inst("Frame", {Size = UDim2.new(1, 0, 0, height or 150), BorderSizePixel = 0, LayoutOrder = self.n}, self.page))
+	local sc = inst("ScrollingFrame", {Position = UDim2.fromOffset(6, 6), Size = UDim2.new(1, -12, 1, -12), BackgroundTransparency = 1, BorderSizePixel = 0,
+		ScrollBarThickness = 2, ScrollBarImageColor3 = STROKE, CanvasSize = UDim2.new(), AutomaticCanvasSize = Enum.AutomaticSize.Y, ScrollingEnabled = false}, f)
+	inst("UIListLayout", {Padding = UDim.new(0, 4), SortOrder = Enum.SortOrder.LayoutOrder}, sc)
+	local empty = inst("TextLabel", {Text = "Nothing saved yet", FontFace = face(MED), TextSize = 12, TextColor3 = MUTED, BackgroundTransparency = 1, Size = UDim2.fromScale(1, 1)}, f)
+	-- only let the inner list steal the drag when it actually overflows (otherwise the page scrolls)
+	sc:GetPropertyChangedSignal("AbsoluteCanvasSize"):Connect(function() sc.ScrollingEnabled = sc.AbsoluteCanvasSize.Y > sc.AbsoluteSize.Y + 1 end)
+	local rows, sel = {}, nil
+	local function paint()
+		for name, r in pairs(rows) do
+			local on = name == sel
+			tween(r.b, 0.15, {BackgroundColor3 = on and CLAY or WHITE, BackgroundTransparency = on and 0.35 or 0.9})
+			r.nameL.FontFace = face(on and SEMI or MED)
+		end
+	end
+	local ctl = {}
+	function ctl.setItems(names, tags)
+		for _, r in pairs(rows) do r.b:Destroy() end
+		table.clear(rows)
+		for i, name in ipairs(names) do
+			local tag = tags and tags[name]
+			local b = inst("TextButton", {Text = "", AutoButtonColor = false, BackgroundColor3 = WHITE, BackgroundTransparency = 0.9, BorderSizePixel = 0,
+				Size = UDim2.new(1, 0, 0, 30), LayoutOrder = i}, sc)
+			corner(b, 10) pressable(b)
+			local nameL = inst("TextLabel", {Text = name, FontFace = face(MED), TextSize = 13, TextColor3 = TEXT, BackgroundTransparency = 1, TextTruncate = Enum.TextTruncate.AtEnd,
+				TextXAlignment = Enum.TextXAlignment.Left, Position = UDim2.fromOffset(12, 0), Size = UDim2.new(1, tag and -128 or -24, 1, 0)}, b)
+			if tag then
+				inst("TextLabel", {Text = tag, FontFace = face(MED), TextSize = 11, TextColor3 = ACCENT2, BackgroundTransparency = 1, AnchorPoint = Vector2.new(1, 0.5),
+					Position = UDim2.new(1, -10, 0.5, 0), Size = UDim2.fromOffset(110, 20), TextXAlignment = Enum.TextXAlignment.Right}, b)
+			end
+			rows[name] = {b = b, nameL = nameL}
+			b.MouseButton1Click:Connect(function()
+				sel = name paint()
+				if cb then task.spawn(cb, name) end
+			end)
+		end
+		empty.Visible = #names == 0
+		if sel and not rows[sel] then sel = nil end
+		paint()
+	end
+	function ctl.select(name, silent)
+		sel = rows[name or ""] and name or nil
+		paint()
+		if cb and not silent then task.spawn(cb, sel) end
+	end
+	function ctl.get() return sel end
+	return ctl
+end
+
 -- text card. returns a function to change the text
 function El:label(text)
 	self.n += 1
@@ -514,6 +567,7 @@ end
 -- numbers/choices/text first, switches last, so intervals are set before a feature turns on
 local function apply(data)
 	local applied, skipped = 0, 0
+	if type(data) ~= "table" then return 0, 0 end
 	for _, kind in ipairs({"slider", "choice", "input", "toggle"}) do
 		for _, key in ipairs(REGN) do
 			local r, v = REG[key], data[key]
@@ -534,15 +588,7 @@ end
 
 UI.nosave = true -- the manager's own controls must not be saved into configs
 local CF = UI.tab("Configs")
-local opts, picked, pickCtl, setInfo, msg = {}, nil, nil, nil, ""
-
-local function rebuildOpts()
-	table.clear(opts)
-	for _, k in ipairs(names()) do opts[#opts + 1] = k end
-	if #opts == 0 then opts[1] = "(none saved)" end
-end
-rebuildOpts()
-if store.configs[opts[1]] then picked = opts[1] end
+local picked, list, setInfo, msg = nil, nil, nil, ""
 
 local function refreshInfo()
 	if not setInfo then return end
@@ -555,14 +601,47 @@ local function say(m)
 	print("[monimoni] " .. (m:gsub("<[^>]+>", "")))
 	refreshInfo()
 end
+local function relist() -- redraw the list (★ marks this game's auto-load)
+	if not list then return end
+	local tags, auto = {}, find(store.autoload[GID])
+	for k, cfg in pairs(store.configs) do
+		local c = 0
+		if type(cfg) == "table" then for _ in pairs(cfg) do c += 1 end end
+		tags[k] = (k == auto and "★ " or "") .. c .. " settings"
+	end
+	list.setItems(names(), tags)
+	list.select(picked, true)
+end
 local function choose(name)
 	picked = store.configs[name or ""] and name or nil
-	if pickCtl then pickCtl.set(picked or opts[1], true) end
+	if list then list.select(picked, true) end
 	refreshInfo()
 end
 
 CF:section("Configs")
 setInfo = CF:label("")
+
+CF:section("Saved configs")
+list = CF:list(170, function(o)
+	picked = store.configs[o] and o or nil
+	refreshInfo()
+end)
+CF:button("Load Selected", function()
+	if not picked then return say("Tap a saved config in the list first") end
+	local a, s = apply(store.configs[picked])
+	say(string.format("Loaded <b>%s</b>: %d applied, %d skipped (not in this game)", picked, a, s))
+end)
+CF:button("Delete Selected", function()
+	if not picked then return say("Tap a saved config in the list first") end
+	local gone = picked
+	store.configs[gone] = nil
+	for g, n in pairs(store.autoload) do if n == gone then store.autoload[g] = nil end end
+	writeStore()
+	picked = names()[1]
+	relist()
+	refreshInfo()
+	say("Deleted <b>" .. gone .. "</b>")
+end)
 
 CF:section("Save current settings")
 local nameBox = CF:input("Config Name", "e.g. fastt")
@@ -575,45 +654,30 @@ CF:button("Save Config", function()
 	local key = existing or name
 	store.configs[key] = snapshot(incToggles)
 	local wrote = writeStore()
-	rebuildOpts()
-	choose(key)
+	picked = key
+	relist()
 	say(wrote and ("Saved <b>" .. key .. "</b>" .. (existing and " (overwrote)" or "")) or "Could not write the file (no writefile?), kept in memory only")
-end)
-
-CF:section("Load")
-pickCtl = CF:choice("Saved Configs", opts, function(o)
-	picked = store.configs[o] and o or nil
-	refreshInfo()
-end)
-CF:button("Load Selected", function()
-	if not picked then return say("Nothing selected, save a config first") end
-	local a, s = apply(store.configs[picked])
-	say(string.format("Loaded <b>%s</b>: %d applied, %d skipped (not in this game)", picked, a, s))
-end)
-CF:button("Delete Selected", function()
-	if not picked then return say("Nothing selected") end
-	local gone = picked
-	store.configs[gone] = nil
-	for g, n in pairs(store.autoload) do if n == gone then store.autoload[g] = nil end end
-	writeStore()
-	rebuildOpts()
-	choose(opts[1])
-	say("Deleted <b>" .. gone .. "</b>")
 end)
 
 CF:section("Auto-load (this game only)")
 CF:button("Set Selected As Auto-Load Here", function()
-	if not picked then return say("Nothing selected") end
+	if not picked then return say("Tap a saved config in the list first") end
 	store.autoload[GID] = picked
 	writeStore()
+	relist()
 	say("Auto-load in this game: <b>" .. picked .. "</b>")
 end)
 CF:button("Clear Auto-Load Here", function()
 	store.autoload[GID] = nil
 	writeStore()
+	relist()
 	say("Auto-load cleared for this game")
 end)
 UI.nosave = false
+
+picked = find(store.autoload[GID]) or names()[1]
+relist()
+refreshInfo()
 
 task.delay(1.5, function() -- after every control of the game script exists
 	if not H.alive then return end
