@@ -208,6 +208,18 @@ divider(Win, UDim2.fromOffset(TOUCH and 170 or 146, 80), UDim2.new(0, 1, 1, -96)
 local Pages = inst("Frame", {Position = UDim2.fromOffset(TOUCH and 184 or 160, 80), Size = UDim2.new(1, TOUCH and -198 or -174, 1, -94), BackgroundTransparency = 1}, Win)
 
 local UI, El, tabs = {}, {}, {}
+-- control registry for the Configs tab: every toggle/slider/choice/input registers as "Tab/Label"
+-- (set UI.nosave = true around controls that must not be saved)
+local REG, REGN = {}, {}
+UI.nosave = false
+local function reg(tab, kind, text, ctl)
+	if UI.nosave then return end
+	local base = tostring(tab.name) .. "/" .. text
+	local key, n = base, 1
+	while REG[key] do n += 1 key = base .. "#" .. n end
+	REG[key] = {kind = kind, ctl = ctl}
+	REGN[#REGN + 1] = key
+end
 local function paintTabs()
 	for _, o in ipairs(tabs) do
 		local on = o.page.Visible
@@ -229,7 +241,7 @@ function UI.tab(name)
 		CanvasSize = UDim2.new(), AutomaticCanvasSize = Enum.AutomaticSize.Y, Visible = false}, Pages)
 	inst("UIListLayout", {Padding = UDim.new(0, 8), SortOrder = Enum.SortOrder.LayoutOrder}, page)
 	inst("UIPadding", {PaddingLeft = UDim.new(0, 2), PaddingRight = UDim.new(0, 9), PaddingBottom = UDim.new(0, 8), PaddingTop = UDim.new(0, 3)}, page)
-	local t = setmetatable({page = page, btn = btn, bar = bar, chev = chev, n = 0}, {__index = El})
+	local t = setmetatable({name = name, page = page, btn = btn, bar = bar, chev = chev, n = 0}, {__index = El})
 	local function select()
 		if page.Visible then return end
 		for _, o in ipairs(tabs) do o.page.Visible = false end
@@ -301,10 +313,16 @@ function El:toggle(text, default, cb)
 		tween(knob, t + 0.06, {Position = on and UDim2.new(0, 21, 0.5, 0) or UDim2.new(0, 3, 0.5, 0)})
 		first = false
 	end
-	inst("TextButton", {Text = "", BackgroundTransparency = 1, Size = UDim2.fromScale(1, 1)}, f).MouseButton1Click:Connect(function()
-		on = not on paint() if cb then task.spawn(cb, on) end
-	end)
+	local function setOn(v, silent) -- control.set(true/false, silent): flips the switch from code (silent = don't fire cb)
+		v = v and true or false
+		if v == on then return end
+		on = v paint() if cb and not silent then task.spawn(cb, on) end
+	end
+	inst("TextButton", {Text = "", BackgroundTransparency = 1, Size = UDim2.fromScale(1, 1)}, f).MouseButton1Click:Connect(function() setOn(not on) end)
 	paint()
+	local ctl = {set = setOn, get = function() return on end}
+	reg(self, "toggle", text, ctl)
+	return ctl
 end
 
 -- slim track with a glowing accent fill. cb(value)
@@ -334,6 +352,17 @@ function El:slider(text, min, max, step, default, cb)
 	conn(UIS.InputChanged, function(i) if dragging and (i.UserInputType == Enum.UserInputType.MouseMovement or i.UserInputType == Enum.UserInputType.Touch) then set(i.Position.X) end end)
 	conn(UIS.InputEnded, function(i) if i.UserInputType == Enum.UserInputType.MouseButton1 or i.UserInputType == Enum.UserInputType.Touch then dragging = false end end)
 	paint()
+	local ctl = {
+		set = function(nv, silent) -- control.set(number, silent): moves the slider from code
+			v = math.clamp(tonumber(nv) or v, min, max)
+			v = math.floor(v / step + 0.5) * step
+			if step < 1 then v = tonumber(string.format("%.2f", v)) end
+			paint() if cb and not silent then task.spawn(cb, v) end
+		end,
+		get = function() return v end
+	}
+	reg(self, "slider", text, ctl)
+	return ctl
 end
 
 -- liquid glass pill that cycles through the options. cb(option)
@@ -361,6 +390,17 @@ function El:choice(text, opts, cb)
 		cur = opts[i % #opts + 1] paint() if cb then task.spawn(cb, cur) end
 	end)
 	paint()
+	local ctl = {
+		set = function(o, silent) -- control.set(option, silent): picks an option from code (adds it if missing)
+			if o == nil then return end
+			if not table.find(opts, o) then opts[#opts + 1] = o end
+			cur = o paint() if cb and not silent then task.spawn(cb, cur) end
+		end,
+		get = function() return cur end,
+		has = function(o) return table.find(opts, o) ~= nil end
+	}
+	reg(self, "choice", text, ctl)
+	return ctl
 end
 
 -- full-width liquid glass pill button
@@ -382,6 +422,10 @@ function El:input(text, placeholder, cb)
 		AnchorPoint = Vector2.new(1, 0.5), Position = UDim2.new(1, -14, 0.5, 0), Size = UDim2.fromOffset(170, 26), ClearTextOnFocus = false, TextTruncate = Enum.TextTruncate.AtEnd}, f)
 	corner(box, "pill") liquid(box)
 	box.FocusLost:Connect(function(enter) if cb then task.spawn(cb, box.Text, enter) end end)
+	reg(self, "input", text, {
+		get = function() return box.Text end,
+		set = function(v, silent) box.Text = tostring(v) if cb and not silent then task.spawn(cb, box.Text, true) end end
+	})
 	return box
 end
 
@@ -413,3 +457,170 @@ Set:button("Rejoin current server", function()
 end)
 Set:section("Hub")
 Set:button("Destroy UI", function() H.Unload() end) -- one tap: stops every loop and connection and removes the menu for good
+
+----------------------------------------------------------------- CONFIGS (save manager)
+-- Generic: knows nothing about any game. Every toggle / slider / choice / input made with UI is auto-registered
+-- as "Tab/Label". One file (monimoni_configs.json) lives in the executor workspace, so the SAME saved configs show
+-- up in every game. Loading only touches controls that exist in the current game; the rest are reported as skipped.
+-- Auto-load is remembered per game.
+do
+local HttpS = game:GetService("HttpService")
+local FILE = "monimoni_configs.json"
+local GID = tostring(game.GameId ~= 0 and game.GameId or game.PlaceId)
+local store = {configs = {}, autoload = {}}
+
+local function readStore()
+	if not (isfile and readfile and isfile(FILE)) then return end
+	local ok, d = pcall(function() return HttpS:JSONDecode(readfile(FILE)) end)
+	if not (ok and type(d) == "table") then return end
+	if type(d.configs) == "table" then store.configs = d.configs end
+	if type(d.autoload) == "table" then store.autoload = d.autoload end
+end
+local function writeStore()
+	if not writefile then return false end
+	return (pcall(writefile, FILE, HttpS:JSONEncode(store)))
+end
+readStore()
+
+local function cleanName(s)
+	s = tostring(s or ""):gsub("[^%w_%- ]", ""):gsub("^%s+", ""):gsub("%s+$", "")
+	return s:sub(1, 32)
+end
+local function find(name)
+	if not name then return nil end
+	if store.configs[name] then return name end
+	local l = tostring(name):lower()
+	for k in pairs(store.configs) do if k:lower() == l then return k end end
+end
+local function names()
+	local t = {}
+	for k in pairs(store.configs) do t[#t + 1] = k end
+	table.sort(t)
+	return t
+end
+
+local function snapshot(withToggles)
+	local d = {}
+	for _, key in ipairs(REGN) do
+		local r = REG[key]
+		if withToggles or r.kind ~= "toggle" then
+			local ok, v = pcall(r.ctl.get)
+			if ok and v ~= nil and not (r.kind == "input" and v == "") then d[key] = v end
+		end
+	end
+	return d
+end
+
+-- numbers/choices/text first, switches last, so intervals are set before a feature turns on
+local function apply(data)
+	local applied, skipped = 0, 0
+	for _, kind in ipairs({"slider", "choice", "input", "toggle"}) do
+		for _, key in ipairs(REGN) do
+			local r, v = REG[key], data[key]
+			if r.kind == kind and v ~= nil then
+				if kind == "choice" and r.ctl.has and not r.ctl.has(v) then
+					skipped += 1
+				elseif pcall(r.ctl.set, v) then
+					applied += 1
+				else
+					skipped += 1
+				end
+			end
+		end
+	end
+	for key in pairs(data) do if not REG[key] then skipped += 1 end end
+	return applied, skipped
+end
+
+UI.nosave = true -- the manager's own controls must not be saved into configs
+local CF = UI.tab("Configs")
+local opts, picked, pickCtl, setInfo, msg = {}, nil, nil, nil, ""
+
+local function rebuildOpts()
+	table.clear(opts)
+	for _, k in ipairs(names()) do opts[#opts + 1] = k end
+	if #opts == 0 then opts[1] = "(none saved)" end
+end
+rebuildOpts()
+if store.configs[opts[1]] then picked = opts[1] end
+
+local function refreshInfo()
+	if not setInfo then return end
+	setInfo((msg ~= "" and (msg .. "\n") or "") ..
+		string.format("selected <b>%s</b> · auto-load here <b>%s</b> · %d saved (shared by every game)",
+			picked or "none", store.autoload[GID] or "off", #names()))
+end
+local function say(m)
+	msg = m
+	print("[monimoni] " .. (m:gsub("<[^>]+>", "")))
+	refreshInfo()
+end
+local function choose(name)
+	picked = store.configs[name or ""] and name or nil
+	if pickCtl then pickCtl.set(picked or opts[1], true) end
+	refreshInfo()
+end
+
+CF:section("Configs")
+setInfo = CF:label("")
+
+CF:section("Save current settings")
+local nameBox = CF:input("Config Name", "e.g. fastt")
+local incToggles = true
+CF:toggle("Include on/off states", true, function(on) incToggles = on end)
+CF:button("Save Config", function()
+	local name = cleanName(nameBox.Text)
+	if name == "" then return say("Type a config name first") end
+	local existing = find(name)
+	local key = existing or name
+	store.configs[key] = snapshot(incToggles)
+	local wrote = writeStore()
+	rebuildOpts()
+	choose(key)
+	say(wrote and ("Saved <b>" .. key .. "</b>" .. (existing and " (overwrote)" or "")) or "Could not write the file (no writefile?), kept in memory only")
+end)
+
+CF:section("Load")
+pickCtl = CF:choice("Saved Configs", opts, function(o)
+	picked = store.configs[o] and o or nil
+	refreshInfo()
+end)
+CF:button("Load Selected", function()
+	if not picked then return say("Nothing selected, save a config first") end
+	local a, s = apply(store.configs[picked])
+	say(string.format("Loaded <b>%s</b>: %d applied, %d skipped (not in this game)", picked, a, s))
+end)
+CF:button("Delete Selected", function()
+	if not picked then return say("Nothing selected") end
+	local gone = picked
+	store.configs[gone] = nil
+	for g, n in pairs(store.autoload) do if n == gone then store.autoload[g] = nil end end
+	writeStore()
+	rebuildOpts()
+	choose(opts[1])
+	say("Deleted <b>" .. gone .. "</b>")
+end)
+
+CF:section("Auto-load (this game only)")
+CF:button("Set Selected As Auto-Load Here", function()
+	if not picked then return say("Nothing selected") end
+	store.autoload[GID] = picked
+	writeStore()
+	say("Auto-load in this game: <b>" .. picked .. "</b>")
+end)
+CF:button("Clear Auto-Load Here", function()
+	store.autoload[GID] = nil
+	writeStore()
+	say("Auto-load cleared for this game")
+end)
+UI.nosave = false
+
+task.delay(1.5, function() -- after every control of the game script exists
+	if not H.alive then return end
+	local key = find(store.autoload[GID])
+	if not key then return end
+	local a, s = apply(store.configs[key])
+	choose(key)
+	say(string.format("Auto-loaded <b>%s</b>: %d applied, %d skipped", key, a, s))
+end)
+end
