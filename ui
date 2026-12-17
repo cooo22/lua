@@ -1,11 +1,87 @@
---[[ monimoni: simple glass hub UI (PC + mobile)
-     RightShift = show/hide on PC · round ≡ button on phones
-     Tabs: Main (your features) · Settings (rejoin, destroy)
-     Add features in the MAIN TAB section at the bottom. Loops: use H.loop(seconds, fn), they stop on Destroy. ]]
+--[==[ MONIMONI HUB: generic glass UI + Performance + Settings + Configs. NO game-specific code lives in this file.
+
+FOR AN AI READING THIS FILE
+  The owner keeps this hub in a GitHub repo and uses it for EVERY game. For each new game, write a separate
+  GAME SCRIPT (template at the bottom of this comment). Do not edit this hub unless asked, and do not
+  re-implement anything the hub already provides.
+
+WHAT THE HUB ALREADY GIVES EVERY GAME (do not rebuild these)
+  - Window, tabs, round ≡ button on phones, RightShift to hide, drag to move
+  - Performance tab: FPS cap + live FPS meter, potato presets, per-effect toggles (all undoable)
+  - Settings tab: speed lock (loopws), Panic button + End key, rejoin server, Destroy UI; anti-AFK is always on
+  - Configs tab: save / load / delete named configs, auto-load per game. EVERY toggle, slider, choice and input
+    is saved automatically under the key "<Tab>/<Label>", and the same configs work in every game
+
+GAME SCRIPT API  (H = getgenv().MoniMoni, available after the hub has run)
+  H.UI                    tab factory: UI.tab(name) -> tab
+  H.conn(signal, fn)      connect a signal; fn is pcall-wrapped; disconnected automatically on Unload
+  H.loop(seconds, fn)     run fn every `seconds` until Unload (pcall-wrapped)
+  H.inst(class, props, parent)    Instance.new helper
+  H.LP                    LocalPlayer
+  H.alive                 false once the hub is unloaded; any long loop must check it
+  H.onUnload(fn)          fn runs on Destroy UI / re-execute: turn features off, restore anything you changed
+  H.onPanic(fn)           fn runs on Panic (button or End key): turn features off and flip your switches
+                          back with ctl.set(false, true)
+  H.finish()              call ONCE at the very end of the game script. It builds Performance / Settings / Configs
+                          AFTER your tabs and applies auto-load. If never called, the hub does it itself after 3 s.
+
+CONTROLS  (tab = UI.tab("Name"))
+  tab:section(text)
+  tab:toggle(text, default, cb(on))                  -> ctl {set(v, silent), get()}
+  tab:slider(text, min, max, step, default, cb(v))   -> ctl {set(v, silent), get()}
+  tab:choice(text, optionsTable, cb(option))         -> ctl {set(option, silent), get(), has(option)}   (tap cycles)
+  tab:input(text, placeholder, cb(text, enter))      -> the TextBox
+  tab:button(text, fn)                               -> the TextButton
+  tab:label(text)                                    -> setter function: setText("RichText <b>ok</b>")
+  tab:list(height, cb(name))                         -> {setItems(names, tagsByName), select(name, silent), get()}
+  ctl.set(v) fires cb (that is how configs load). ctl.set(v, true) does not: use it for panic / visual sync.
+
+RULES THAT KEEP SAVING WORKING
+  1. The callback is the single source of truth. Loading a config calls cb, so cb must apply the state itself.
+  2. Keep "<Tab>/<Label>" stable. Never put counters or dynamic text in a label (the saved key would change).
+  3. Set UI.nosave = true before controls that must NOT be saved and UI.nosave = false right after.
+  4. Defaults must be safe: toggles default to false and nothing runs until the user flips it.
+  5. Every feature needs an off path: handle it in H.onPanic and H.onUnload.
+  6. Guard executor-only functions (hookfunction, firesignal, getconnections, setfpscap, ...) with type(x) == "function".
+  7. Wrap remote calls in pcall, throttle spam (interval or cap), and never loop without checking H.alive.
+  8. Re-running the game script reloads the hub and rebuilds everything, so no state may leak between runs.
+
+GAME SCRIPT TEMPLATE  (save as <game>.lua in the repo; run only this file in that game)
+
+  local HUB = "https://raw.githubusercontent.com/cooo22/lua/refs/heads/main/ui"
+  local CACHE = "monimoni_ui.lua"
+  local ok0, src0 = pcall(function() return game:HttpGet(HUB) end)
+  local f0 = ok0 and type(src0) == "string" and #src0 > 500 and loadstring(src0)
+  if f0 then
+  	if writefile then pcall(writefile, CACHE, src0) end
+  elseif isfile and isfile(CACHE) then
+  	f0 = loadstring(readfile(CACHE))
+  end
+  if not f0 then return warn("[game] cannot load the hub") end
+  f0()
+  local H = ((getgenv and getgenv()) or _G).MoniMoni
+  local UI, conn, LP = H.UI, H.conn, H.LP
+
+  local okG, errG = xpcall(function()
+  	local state = {farm = false, delay = 0.5}
+  	local ctls = {}
+  	local Main = UI.tab("Main")
+  	Main:section("Farm")
+  	ctls.farm = Main:toggle("Auto Farm", false, function(on) state.farm = on end)
+  	Main:slider("Delay (s)", 0.1, 5, 0.1, state.delay, function(v) state.delay = v end)
+  	H.loop(0.1, function() if state.farm then --[[ do the work, pcall remotes ]] end end)
+  	H.onPanic(function() state.farm = false ctls.farm.set(false, true) end)
+  	H.onUnload(function() state.farm = false end)
+  end, debug.traceback)
+  if not okG then warn("[game] " .. tostring(errG)) end
+  H.finish()
+
+  See halo_egg.lua in the repo for a complete real example (remotes, loops, hooks, panic, cleanup).
+]==]
 
 local G = getgenv and getgenv() or _G
 if G.MoniMoni and G.MoniMoni.Unload then pcall(G.MoniMoni.Unload) end
-local H = {conns = {}, insts = {}, alive = true}
+local H = {conns = {}, insts = {}, alive = true, cleanups = {}, panics = {}}
 G.MoniMoni = H
 
 local Players = game:GetService("Players")
@@ -23,8 +99,13 @@ local function inst(cls, p, parent) local i = Instance.new(cls) for k, v in pair
 function H.loop(dt, f) task.spawn(function() while H.alive do pcall(f) task.wait(dt) end end) end
 
 -- one tap on Destroy: everything stops and is removed for good
+function H.onUnload(fn) H.cleanups[#H.cleanups + 1] = fn end -- game scripts: restore/disable things here
+function H.onPanic(fn) H.panics[#H.panics + 1] = fn end -- game scripts: turn features off here
+function H.panic() for _, fn in ipairs(H.panics) do pcall(fn) end end
 function H.Unload()
+	if not H.alive then return end
 	H.alive = false
+	for _, fn in ipairs(H.cleanups) do pcall(fn) end
 	for _, c in ipairs(H.conns) do pcall(c.Disconnect, c) end
 	for _, i in ipairs(H.insts) do pcall(i.Destroy, i) end
 	H.conns, H.insts = {}, {}
@@ -208,6 +289,7 @@ divider(Win, UDim2.fromOffset(TOUCH and 170 or 146, 80), UDim2.new(0, 1, 1, -96)
 local Pages = inst("Frame", {Position = UDim2.fromOffset(TOUCH and 184 or 160, 80), Size = UDim2.new(1, TOUCH and -198 or -174, 1, -94), BackgroundTransparency = 1}, Win)
 
 local UI, El, tabs = {}, {}, {}
+H.UI, H.conn, H.inst, H.LP = UI, conn, inst, LP -- exported for game scripts
 -- control registry for the Configs tab: every toggle/slider/choice/input registers as "Tab/Label"
 -- (set UI.nosave = true around controls that must not be saved)
 local REG, REGN = {}, {}
@@ -492,24 +574,353 @@ function El:label(text)
 	return function(s) l.Text = s end
 end
 
------------------------------------------------------------------ MAIN TAB (put your features here)
-local Main = UI.tab("Main")
-Main:section("Example")
-Main:toggle("Example toggle", false, function(on) print("toggle:", on) end)
-Main:slider("Example slider", 0, 100, 1, 50, function(v) print("slider:", v) end)
-Main:choice("Example choice", {"One", "Two", "Three"}, function(o) print("choice:", o) end)
-Main:input("Example input", "type + Enter", function(t, enter) if enter then print("input:", t) end end)
-Main:button("Example button", function() print("clicked") end)
-Main:label("Add your own features in the Main tab.")
+----------------------------------------------------------------- BUILT-IN TABS
+-- Performance / Settings / Configs are generic. They are built LAST so a game script's tabs come first.
+local built = false
+local function buildBuiltins()
+	if built or not H.alive then return end
+	built = true
+do
+local okPerf, errPerf = xpcall(function()
+if not (H and UI and conn and LP) then return warn("[monimoni] perf: UI globals missing") end
 
------------------------------------------------------------------ SETTINGS TAB
+local env = (getgenv and getgenv()) or _G
+local run, Lighting = game:GetService("RunService"), game:GetService("Lighting")
+local clock = os.clock
+local rendering = settings().Rendering -- strong ref so saved originals survive GC
+
+local state = {capOn = false, fpsCap = 120, auto = false}
+local dead, level, lowSecs = false, 0, 0
+local hasCap = type(setfpscap) == "function"
+local prevCap, capApplied
+
+-- ===== FPS cap =====
+local function applyCap()
+	if not hasCap then return end
+	if prevCap == nil and type(getfpscap) == "function" then
+		local ok, v = pcall(getfpscap)
+		prevCap = ok and tonumber(v) or false
+	end
+	capApplied = true
+	pcall(setfpscap, state.fpsCap)
+end
+local function restoreCap()
+	if not (hasCap and capApplied) then return end
+	capApplied = false
+	pcall(setfpscap, prevCap or 60)
+end
+
+-- ===== Effect groups (each one remembers original values so it can be undone) =====
+-- group fields: label, handle(o, set) per instance, env(set) one-off properties, undo() extra restore
+local G, order, hooks = {}, {}, {}
+local function group(key, def)
+	def.key, def.on = key, false
+	def.orig = setmetatable({}, {__mode = "k"})
+	def.set = function(o, prop, val)
+		local t = def.orig[o]
+		if not t then t = {} def.orig[o] = t end
+		if t[prop] == nil then t[prop] = o[prop] end
+		o[prop] = val
+	end
+	G[key] = def
+	order[#order + 1] = key
+end
+
+local function restoreOrig(g)
+	for o, props in pairs(g.orig) do
+		for p, v in pairs(props) do pcall(function() o[p] = v end) end
+	end
+	g.orig = setmetatable({}, {__mode = "k"})
+end
+
+local terrain = workspace:FindFirstChildOfClass("Terrain")
+local prevTech
+local function techItem(v)
+	if typeof(v) == "EnumItem" then return v end
+	return Enum.Technology:FromValue(tonumber(v) or 3)
+end
+
+group("quality", {label = "Lowest graphics quality",
+	env = function(set) set(rendering, "QualityLevel", Enum.QualityLevel.Level01) end})
+
+group("compat", {label = "Compatibility lighting (big FPS gain)",
+	env = function()
+		if not (sethiddenproperty and gethiddenproperty) then return warn("[monimoni] compatibility lighting needs sethiddenproperty") end
+		local ok, cur = pcall(gethiddenproperty, Lighting, "Technology")
+		if ok and prevTech == nil then prevTech = cur end
+		pcall(sethiddenproperty, Lighting, "Technology", Enum.Technology.Compatibility)
+	end,
+	undo = function()
+		if prevTech ~= nil and sethiddenproperty then pcall(sethiddenproperty, Lighting, "Technology", techItem(prevTech)) end
+	end})
+
+group("post", {label = "Remove post-processing, clouds & haze",
+	handle = function(o, set)
+		if o:IsA("PostEffect") or o:IsA("Clouds") then set(o, "Enabled", false)
+		elseif o:IsA("Atmosphere") then set(o, "Density", 0) set(o, "Haze", 0) end
+	end})
+
+group("shadows", {label = "Disable shadows",
+	env = function(set) set(Lighting, "GlobalShadows", false) end,
+	handle = function(o, set) if o:IsA("BasePart") and o.CastShadow then set(o, "CastShadow", false) end end})
+
+group("fx", {label = "Kill particles, trails & beams",
+	handle = function(o, set)
+		if o:IsA("ParticleEmitter") then set(o, "Enabled", false) set(o, "Lifetime", NumberRange.new(0)) -- Lifetime 0 also kills :Emit() bursts
+		elseif o:IsA("Trail") or o:IsA("Beam") or o:IsA("Fire") or o:IsA("Smoke") or o:IsA("Sparkles") then set(o, "Enabled", false)
+		elseif o:IsA("Explosion") then set(o, "Visible", false) end
+	end})
+
+group("lights", {label = "Disable dynamic lights",
+	handle = function(o, set) if o:IsA("Light") then set(o, "Enabled", false) end end})
+
+group("materials", {label = "Plain materials, no reflections",
+	handle = function(o, set)
+		if o:IsA("BasePart") and not o:IsA("Terrain") then
+			if o.Material ~= Enum.Material.Plastic then set(o, "Material", Enum.Material.Plastic) end
+			if o.Reflectance ~= 0 then set(o, "Reflectance", 0) end
+			if o:IsA("MeshPart") or o:IsA("PartOperation") then set(o, "RenderFidelity", Enum.RenderFidelity.Performance) end
+		end
+	end})
+
+group("decals", {label = "Hide decals & textures",
+	handle = function(o, set) if o:IsA("Decal") then set(o, "Transparency", 1) end end}) -- Texture inherits Decal
+
+group("water", {label = "Flatten water & terrain",
+	env = function(set)
+		local t = (terrain and terrain.Parent) and terrain or workspace:FindFirstChildOfClass("Terrain")
+		if not t then return end
+		terrain = t
+		set(t, "WaterWaveSize", 0) set(t, "WaterWaveSpeed", 0) set(t, "WaterReflectance", 0)
+		pcall(set, t, "Decoration", false)
+	end})
+
+-- animations: freeze other characters / NPCs (never your own)
+local animators = setmetatable({}, {__mode = "k"})
+local frozen = setmetatable({}, {__mode = "k"})
+group("anim", {label = "Freeze other characters' animations",
+	handle = function(o) if o:IsA("Animator") then animators[o] = true end end,
+	undo = function()
+		for t, sp in pairs(frozen) do pcall(t.AdjustSpeed, t, sp) end
+		table.clear(frozen)
+	end})
+
+local function scan(g)
+	if not g.handle then return end
+	task.spawn(function()
+		for _, root in ipairs({workspace, Lighting}) do
+			local ok, desc = pcall(root.GetDescendants, root)
+			if ok then
+				for i, o in ipairs(desc) do
+					if not g.on then return end
+					pcall(g.handle, o, g.set)
+					if i % 300 == 0 then task.wait() end
+				end
+			end
+		end
+	end)
+end
+
+local function refreshHooks() -- only listen for new instances while something is on
+	local any = false
+	for _, g in pairs(G) do if g.on then any = true break end end
+	if any and #hooks == 0 then
+		for _, root in ipairs({workspace, Lighting}) do
+			hooks[#hooks + 1] = conn(root.DescendantAdded, function(o)
+				for _, g in pairs(G) do if g.on and g.handle then pcall(g.handle, o, g.set) end end
+			end)
+		end
+	elseif not any then
+		for i = #hooks, 1, -1 do pcall(function() hooks[i]:Disconnect() end) hooks[i] = nil end
+	end
+end
+
+local function setGroup(key, on)
+	local g = G[key]
+	if not g or g.on == on then return end
+	g.on = on
+	if on then
+		if g.env then pcall(g.env, g.set) end
+		scan(g)
+	else
+		restoreOrig(g)
+		if g.undo then pcall(g.undo) end
+	end
+	refreshHooks()
+end
+
+-- ===== Presets =====
+local PRESETS = {
+	light  = {post = true, shadows = true},
+	potato = {quality = true, post = true, shadows = true, fx = true, lights = true, water = true},
+	ultra  = {quality = true, compat = true, post = true, shadows = true, fx = true, lights = true, water = true, materials = true, anim = true}, -- decals stay manual
+}
+local LEVEL, NAMES = {light = 1, potato = 2, ultra = 3}, {"light", "potato", "ultra"}
+local tctl = {} -- toggle controls (so presets move the switches on screen)
+
+local function setG(key, on)
+	local c = tctl[key]
+	if type(c) == "table" and c.set then c.set(on) else setGroup(key, on) end
+end
+local function applyPreset(name)
+	local p = PRESETS[name] or {}
+	for _, key in ipairs(order) do setG(key, p[key] == true) end
+	level = LEVEL[name] or 0
+end
+
+-- ===== Meter + housekeeping loop =====
+local frames, maxdt, t0 = 0, 0, clock()
+conn(run.RenderStepped, function(dt)
+	frames = frames + 1
+	if dt > maxdt then maxdt = dt end
+end)
+
+local setFps
+local function fpsText(fps, low)
+	local tgt = state.fpsCap
+	local col = fps >= tgt * 0.92 and "#7ED67E" or (fps >= tgt * 0.7 and "#E6C45A" or "#E5736B")
+	return string.format('FPS <font color="%s"><b>%d</b></font> · low <b>%d</b> · target %d · level <b>%d</b>%s%s',
+		col, math.floor(fps + 0.5), math.floor(low + 0.5), tgt, level, state.capOn and " · cap on" or "", hasCap and "" or " · setfpscap not supported")
+end
+
+task.spawn(function()
+	local tick = 0
+	while not dead and H.alive do
+		task.wait(0.5)
+		tick = tick + 1
+		pcall(function()
+			-- freeze other characters (every 0.5s)
+			if G.anim.on then
+				local mine = LP.Character
+				for a in pairs(animators) do
+					if a.Parent and not (mine and a:IsDescendantOf(mine)) then
+						for _, t in ipairs(a:GetPlayingAnimationTracks()) do
+							if t.Speed ~= 0 then frozen[t] = t.Speed t:AdjustSpeed(0) end
+						end
+					end
+				end
+			end
+			if tick % 2 == 0 then -- every 1s: meter + auto-escalate
+				local now = clock()
+				local fps = frames / math.max(now - t0, 0.001)
+				local low = maxdt > 0 and 1 / maxdt or fps
+				frames, maxdt, t0 = 0, 0, now
+				if setFps then setFps(fpsText(fps, low)) end
+				if state.auto and state.capOn and level < 3 then
+					if lowSecs < 0 then lowSecs = lowSecs + 1
+					elseif fps < state.fpsCap * 0.85 then lowSecs = lowSecs + 1
+					else lowSecs = 0 end
+					if lowSecs >= 5 then
+						applyPreset(NAMES[level + 1])
+						lowSecs = -10 -- cooldown so the scan can finish before judging again
+						print("[monimoni] FPS below target, escalated to level " .. level)
+					end
+				end
+			end
+			if tick % 10 == 0 and state.capOn then applyCap() end -- 5s: the game/engine can reset the cap
+			if tick % 40 == 0 then -- 20s: re-apply for things the game re-enabled or spawned unseen
+				for _, g in pairs(G) do if g.on then scan(g) end end
+			end
+		end)
+	end
+end)
+
+-- ===== Cleanup (Unload and re-execute both restore everything) =====
+local function cleanup()
+	if dead then return end
+	dead = true
+	for _, key in ipairs(order) do pcall(setGroup, key, false) end
+	restoreCap()
+	for i = #hooks, 1, -1 do pcall(function() hooks[i]:Disconnect() end) hooks[i] = nil end
+end
+H.onUnload(cleanup)
+
+-- ===== UI =====
+local PF = UI.tab("Performance")
+PF:section("FPS")
+setFps = PF:label("measuring...")
+tctl.cap = PF:toggle("FPS Cap", false, function(on)
+	state.capOn = on
+	if on then applyCap() else restoreCap() end
+end)
+PF:slider("Target FPS", 30, 240, 10, state.fpsCap, function(v)
+	state.fpsCap = math.floor(v)
+	if state.capOn then applyCap() end
+end)
+PF:toggle("Auto-Escalate (needs FPS Cap)", false, function(on) state.auto = on lowSecs = 0 end)
+
+PF:section("Presets")
+PF:button("Light  (post-fx + shadows)", function() applyPreset("light") end)
+PF:button("Potato  (+ particles, lights, quality)", function() applyPreset("potato") end)
+PF:button("Ultra Potato  (everything but decals)", function() applyPreset("ultra") end)
+PF:button("Restore Everything", function() applyPreset("off") end)
+
+PF:section("Fine tune")
+for _, key in ipairs(order) do
+	tctl[key] = PF:toggle(G[key].label, false, function(on) setGroup(key, on) end)
+end
+end, debug.traceback)
+if not okPerf then warn("[monimoni] performance module error: " .. tostring(errPerf)) end
+end
+do
+local ss = {locked = false, value = math.clamp(math.floor(tonumber(shared.monimoniSpeed) or 44), 1, 500)}
+local hum, orig, speedConn
+local function bind(h)
+	if speedConn then speedConn:Disconnect() speedConn = nil end
+	hum = h
+	if not h then return end
+	speedConn = h:GetPropertyChangedSignal("WalkSpeed"):Connect(function()
+		if H.alive and ss.locked and h.WalkSpeed ~= ss.value then h.WalkSpeed = ss.value end
+	end)
+	if ss.locked then h.WalkSpeed = ss.value end
+end
+conn(LP.CharacterAdded, function(ch) task.spawn(function() bind(ch:WaitForChild("Humanoid", 10)) end) end)
+if LP.Character then bind(LP.Character:FindFirstChildOfClass("Humanoid")) end
+
+local function setLock(on)
+	if on and not ss.locked and hum then orig = hum.WalkSpeed end
+	ss.locked = on
+	if hum then hum.WalkSpeed = on and ss.value or (orig or 16) end
+end
+local function setSpeed(v)
+	ss.value = math.clamp(math.floor(v), 1, 500)
+	shared.monimoniSpeed = ss.value
+	if ss.locked and hum then hum.WalkSpeed = ss.value end
+end
+H.setLock, H.setSpeed = setLock, setSpeed
+
+local lockCtl
+H.onPanic(function() setLock(false) if lockCtl then lockCtl.set(false, true) end end)
+H.onUnload(function() setLock(false) if speedConn then speedConn:Disconnect() speedConn = nil end end)
+
+-- anti-AFK (always on)
+local vu = game:GetService("VirtualUser")
+conn(LP.Idled, function()
+	if not H.alive then return end
+	pcall(function()
+		vu:CaptureController()
+		vu:ClickButton2(Vector2.new(0, 0))
+	end)
+end)
+
+-- panic key
+conn(UIS.InputBegan, function(i, gp)
+	if not gp and i.KeyCode == Enum.KeyCode.End then H.panic() print("[monimoni] PANIC") end
+end)
+
 local Set = UI.tab("Settings")
+Set:section("Speed Lock")
+lockCtl = Set:toggle("Speed Lock (loopws)", false, function(on) setLock(on) end)
+Set:slider("Speed Value", 1, 500, 1, ss.value, function(v) setSpeed(v) end)
+Set:section("Safety")
+Set:button(TOUCH and "Panic (Disable All)" or "Panic (Disable All) · End key", function() H.panic() end)
 Set:section("Server")
 Set:button("Rejoin current server", function()
 	if not pcall(TPS.TeleportToPlaceInstance, TPS, game.PlaceId, game.JobId, LP) then pcall(TPS.Teleport, TPS, game.PlaceId, LP) end
 end)
 Set:section("Hub")
 Set:button("Destroy UI", function() H.Unload() end) -- one tap: stops every loop and connection and removes the menu for good
+end
 
 ----------------------------------------------------------------- CONFIGS (save manager)
 -- Generic: knows nothing about any game. Every toggle / slider / choice / input made with UI is auto-registered
@@ -679,7 +1090,7 @@ picked = find(store.autoload[GID]) or names()[1]
 relist()
 refreshInfo()
 
-task.delay(1.5, function() -- after every control of the game script exists
+task.delay(0.5, function() -- after every control of the game script exists
 	if not H.alive then return end
 	local key = find(store.autoload[GID])
 	if not key then return end
@@ -688,3 +1099,6 @@ task.delay(1.5, function() -- after every control of the game script exists
 	say(string.format("Auto-loaded <b>%s</b>: %d applied, %d skipped", key, a, s))
 end)
 end
+end
+function H.finish() buildBuiltins() end
+task.delay(3, buildBuiltins) -- fallback for games where no game script calls H.finish()
