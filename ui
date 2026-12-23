@@ -323,13 +323,13 @@ end, function()
 	WS.restPos = Win.Position
 end, clampWin)
 
--- round glass button to bring the menu back on phones (hidden while menu is open so it never blocks HUD)
+-- round glass button to open / close the menu on phones (always visible)
 local savedTog = type(store.prefs.togPos) == "table" and store.prefs.togPos or nil
 local Tog = inst("TextButton", {Text = "≡", FontFace = face(SEMI), TextSize = 28, AutoButtonColor = false, TextColor3 = TEXT,
 	BackgroundColor3 = BG, BackgroundTransparency = 0.1, BorderSizePixel = 0,
 	AnchorPoint = Vector2.new(0.5, 0.5),
 	Position = savedTog and UDim2.new(tonumber(savedTog.xs) or 0, tonumber(savedTog.xo) or 0, tonumber(savedTog.ys) or 0, tonumber(savedTog.yo) or 0) or UDim2.fromScale(BTN.cx, BTN.cy),
-	Size = UDim2.fromOffset(52, 52), Visible = false}, Gui)
+	Size = UDim2.fromOffset(52, 52), Visible = TOUCH, ZIndex = 10}, Gui)
 local function clampTog()
 	local r = (Tog.AbsoluteSize.X * 0.5) + 6
 	clampFrame(Tog, r, r, r)
@@ -358,7 +358,7 @@ local setMenuOpen
 do
 	local ignoreVis = 0
 	local function setVis(v) if Win.Visible ~= v then ignoreVis += 1 Win.Visible = v end end
-	local function syncTog() Tog.Visible = TOUCH and not WS.targetVis end
+	local function syncTog() Tog.Visible = TOUCH end
 	local function openAnim()
 		if not WS.anim then WS.restPos = Win.Position end
 		cancelWinTweens()
@@ -424,7 +424,7 @@ end
 
 local togAt
 Tog.InputBegan:Connect(function() togAt = Tog.AbsolutePosition end)
-Tog.Activated:Connect(function() if togAt and (Tog.AbsolutePosition - togAt).Magnitude > 6 then return end setMenuOpen(true) end)
+Tog.Activated:Connect(function() if togAt and (Tog.AbsolutePosition - togAt).Magnitude > 6 then return end setMenuOpen(not WS.targetVis) end)
 
 conn(UIS.InputBegan, function(i, gp)
 	if gp then return end
