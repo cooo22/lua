@@ -27,7 +27,8 @@ GAME SCRIPT API  (H = getgenv().MoniMoni, available after the hub has run)
                           AFTER your tabs and applies auto-load. If never called, the hub does it itself after 3 s.
 
 CONTROLS  (tab = UI.tab("Name"))
-  tab:section(text)
+  tab:section(text, collapsible, defaultOpen)
+  tab:folder(text, defaultOpen)                        -> nested folder (supports all tab controls)
   tab:toggle(text, default, cb(on))                  -> ctl {set(v, silent), get()}
   tab:slider(text, min, max, step, default, cb(v))   -> ctl {set(v, silent), get()}
   tab:choice(text, optionsTable, cb(option))         -> ctl {set(option, silent), get(), has(option)}   (tap cycles)
@@ -149,8 +150,10 @@ local CLAY, ACCENT2 = ACCENTS[accentName][1], ACCENTS[accentName][2]
 local WHITE = Color3.new(1, 1, 1)
 local GLASS = math.clamp(tonumber(store.prefs.glass) or 0.1, 0, 0.5)
 local TOUCH = UIS.TouchEnabled and not UIS.KeyboardEnabled
-local WW, WH = 540, 380 -- window size on PC
-if TOUCH then WW, WH = 620, 430 end -- same design size as the original hub, so text/cards/tabs look the same
+local DEF_WW, DEF_WH = TOUCH and 620 or 540, TOUCH and 430 or 380
+local savedSz = type(store.prefs.winSize) == "table" and store.prefs.winSize or nil
+local WW = math.clamp(math.floor(tonumber(savedSz and savedSz.w) or DEF_WW), 440, 860)
+local WH = math.clamp(math.floor(tonumber(savedSz and savedSz.h) or DEF_WH), 300, 640)
 -- phone layout measured from the screenshot (2340x1080): fractions of the screen
 local BOX = {cx = 1187.5 / 2340, cy = 532.5 / 1080, w = 1305 / 2340} -- big window: center + width
 local BTN = {cx = 148 / 2340, cy = 655 / 1080, d = 128 / 2340} -- round toggle button: center + diameter
@@ -323,10 +326,53 @@ end, function()
 	WS.restPos = Win.Position
 end, clampWin)
 
--- round glass button to open / close the menu on phones (always visible)
+-- bottom-right resize grip (pins top-left corner while resizing, persisted in store.prefs.winSize)
+do
+	local grip = inst("TextButton", {Text = "◢", FontFace = face(MED), TextSize = 13, TextColor3 = MUTED, TextTransparency = 0.35,
+		BackgroundTransparency = 1, AutoButtonColor = false, AnchorPoint = Vector2.new(1, 1),
+		Position = UDim2.new(1, -4, 1, -4), Size = UDim2.fromOffset(TOUCH and 26 or 20, TOUCH and 26 or 20), ZIndex = 12}, Win)
+	local rInput, rStart, rW, rH, rPos
+	grip.MouseEnter:Connect(function() tween(grip, 0.15, {TextTransparency = 0}) end)
+	grip.MouseLeave:Connect(function() tween(grip, 0.15, {TextTransparency = 0.35}) end)
+	grip.InputBegan:Connect(function(i)
+		if not rInput and (i.UserInputType == Enum.UserInputType.MouseButton1 or i.UserInputType == Enum.UserInputType.Touch) then
+			if WS.anim then
+				cancelWinTweens()
+				fit.Scale = WS.fit * WS.userScale
+				Shadow.ImageTransparency = 0.82
+			end
+			rInput, rStart, rW, rH, rPos = i, i.Position, WW, WH, Win.Position
+		end
+	end)
+	conn(UIS.InputChanged, function(i)
+		if not rInput then return end
+		local okTouch = rInput.UserInputType == Enum.UserInputType.Touch and i == rInput
+		local okMouse = rInput.UserInputType == Enum.UserInputType.MouseButton1 and i.UserInputType == Enum.UserInputType.MouseMovement
+		if okTouch or okMouse then
+			local d = i.Position - rStart
+			local sc = math.max(fit.Scale, 0.1)
+			local nw = math.clamp(math.floor(rW + d.X / sc + 0.5), 440, 860)
+			local nh = math.clamp(math.floor(rH + d.Y / sc + 0.5), 300, 640)
+			WW, WH = nw, nh
+			Win.Size = UDim2.fromOffset(nw, nh)
+			Win.Position = UDim2.new(rPos.X.Scale, rPos.X.Offset + (nw - rW) * sc * 0.5, rPos.Y.Scale, rPos.Y.Offset + (nh - rH) * sc * 0.5)
+		end
+	end)
+	conn(UIS.InputEnded, function(i)
+		if not rInput then return end
+		if i == rInput or (rInput.UserInputType == Enum.UserInputType.MouseButton1 and i.UserInputType == Enum.UserInputType.MouseButton1) then
+			rInput = nil
+			store.prefs.winSize = {w = WW, h = WH}
+			writeStore()
+			clampWin()
+		end
+	end)
+end
+
+-- round glass button to open / close the menu on phones (always visible; dims gently when menu is open)
 local savedTog = type(store.prefs.togPos) == "table" and store.prefs.togPos or nil
 local Tog = inst("TextButton", {Text = "≡", FontFace = face(SEMI), TextSize = 28, AutoButtonColor = false, TextColor3 = TEXT,
-	BackgroundColor3 = BG, BackgroundTransparency = 0.1, BorderSizePixel = 0,
+	BackgroundColor3 = BG, BackgroundTransparency = 0.45, TextTransparency = 0.35, BorderSizePixel = 0,
 	AnchorPoint = Vector2.new(0.5, 0.5),
 	Position = savedTog and UDim2.new(tonumber(savedTog.xs) or 0, tonumber(savedTog.xo) or 0, tonumber(savedTog.ys) or 0, tonumber(savedTog.yo) or 0) or UDim2.fromScale(BTN.cx, BTN.cy),
 	Size = UDim2.fromOffset(52, 52), Visible = TOUCH, ZIndex = 10}, Gui)
@@ -345,7 +391,7 @@ if TOUCH then
 	conn(workspace.CurrentCamera:GetPropertyChangedSignal("ViewportSize"), placeTog)
 end
 corner(Tog, "pill") pressable(Tog)
-local togGlow = inst("UIStroke", {Color = CLAY, Thickness = 2.5, Transparency = 0.15, ApplyStrokeMode = Enum.ApplyStrokeMode.Border}, Tog)
+local togGlow = inst("UIStroke", {Color = CLAY, Thickness = 2.5, Transparency = 0.55, ApplyStrokeMode = Enum.ApplyStrokeMode.Border}, Tog)
 onAccent(function() togGlow.Color = CLAY end)
 dragify(Tog, Tog, nil, function()
 	local p = Tog.Position
@@ -353,12 +399,37 @@ dragify(Tog, Tog, nil, function()
 	writeStore()
 end, clampTog)
 
+local function resetWinSize()
+	cancelWinTweens()
+	WW, WH = DEF_WW, DEF_WH
+	Win.Size = UDim2.fromOffset(WW, WH)
+	store.prefs.winSize = nil
+	writeStore()
+	refit()
+	Win.Position = DEFAULT_POS
+	WS.restPos = DEFAULT_POS
+	Shadow.ImageTransparency = 0.82
+	task.defer(clampWin)
+end
+local function resetTogPos()
+	Tog.Position = UDim2.fromScale(BTN.cx, BTN.cy)
+	store.prefs.togPos = nil
+	writeStore()
+	task.defer(clampTog)
+end
+
 -- open / close motion: eases in from slightly smaller and lower, and out the same way
 local setMenuOpen
 do
 	local ignoreVis = 0
 	local function setVis(v) if Win.Visible ~= v then ignoreVis += 1 Win.Visible = v end end
-	local function syncTog() Tog.Visible = TOUCH end
+	local function syncTog()
+		Tog.Visible = TOUCH
+		if TOUCH then
+			tween(Tog, 0.25, {BackgroundTransparency = WS.targetVis and 0.45 or 0.1, TextTransparency = WS.targetVis and 0.35 or 0})
+			tween(togGlow, 0.25, {Transparency = WS.targetVis and 0.55 or 0.15})
+		end
+	end
 	local function openAnim()
 		if not WS.anim then WS.restPos = Win.Position end
 		cancelWinTweens()
@@ -562,11 +633,92 @@ local function lbl(parent, text, rightPad)
 		Position = UDim2.fromOffset(16, 0), Size = UDim2.new(1, -(rightPad or 32), 1, 0), TextXAlignment = Enum.TextXAlignment.Left}, parent)
 end
 
-function El:section(text)
+function El:section(text, collapsible, defaultOpen)
+	self._sec = nil
 	self.n += 1
-	local l = inst("TextLabel", {Text = string.upper(text), FontFace = face(MED), TextSize = 11, BackgroundTransparency = 1, TextColor3 = MUTED,
-		Size = UDim2.new(1, 0, 0, 24), TextXAlignment = Enum.TextXAlignment.Left, LayoutOrder = self.n}, self.page)
-	inst("UIPadding", {PaddingLeft = UDim.new(0, 4), PaddingTop = UDim.new(0, 8)}, l)
+	if not collapsible then
+		local l = inst("TextLabel", {Text = string.upper(text), FontFace = face(MED), TextSize = 11, BackgroundTransparency = 1, TextColor3 = MUTED,
+			Size = UDim2.new(1, 0, 0, 24), TextXAlignment = Enum.TextXAlignment.Left, LayoutOrder = self.n}, self.page)
+		inst("UIPadding", {PaddingLeft = UDim.new(0, 4), PaddingTop = UDim.new(0, 8)}, l)
+		return
+	end
+	local open = (defaultOpen == nil) and true or (defaultOpen == true)
+	local hdr = card(inst("TextButton", {Text = "", AutoButtonColor = false, Size = UDim2.new(1, 0, 0, 32), BorderSizePixel = 0, LayoutOrder = self.n}, self.page))
+	pressable(hdr)
+	local titleL = inst("TextLabel", {Text = string.upper(text), FontFace = face(SEMI), TextSize = 11, BackgroundTransparency = 1, TextColor3 = MUTED,
+		Position = UDim2.fromOffset(14, 0), Size = UDim2.new(1, -68, 1, 0), TextXAlignment = Enum.TextXAlignment.Left, TextTruncate = Enum.TextTruncate.AtEnd}, hdr)
+	local countL = inst("TextLabel", {Text = "", FontFace = face(MED), TextSize = 11, BackgroundTransparency = 1, TextColor3 = MUTED,
+		AnchorPoint = Vector2.new(1, 0.5), Position = UDim2.new(1, -30, 0.5, 0), Size = UDim2.fromOffset(40, 20), TextXAlignment = Enum.TextXAlignment.Right}, hdr)
+	local chevL = inst("TextLabel", {Text = open and "▾" or "▸", FontFace = face(SEMI), TextSize = 14, BackgroundTransparency = 1, TextColor3 = TEXT,
+		AnchorPoint = Vector2.new(1, 0.5), Position = UDim2.new(1, -12, 0.5, 0), Size = UDim2.fromOffset(14, 20), TextXAlignment = Enum.TextXAlignment.Right}, hdr)
+	local grp = {open = open, items = {}, hdr = hdr}
+	local function setOpen(v)
+		grp.open = v and true or false
+		chevL.Text = grp.open and "▾" or "▸"
+		titleL.TextColor3 = grp.open and TEXT or MUTED
+		for _, ch in ipairs(grp.items) do
+			if ch.Parent then ch.Visible = grp.open end
+		end
+	end
+	if not self._secHook then
+		self._secHook = self.page.ChildAdded:Connect(function(ch)
+			local g = self._sec
+			if g and ch ~= g.hdr and ch:IsA("GuiObject") then
+				g.items[#g.items + 1] = ch
+				ch.Visible = g.open
+				g.countL.Text = tostring(#g.items)
+			end
+		end)
+	end
+	grp.countL = countL
+	self._sec = grp
+	hdr.MouseButton1Click:Connect(function() setOpen(not grp.open) end)
+	setOpen(open)
+	return {setOpen = setOpen, isOpen = function() return grp.open end}
+end
+
+-- tappable glass folder that expands/collapses nested controls (supports all tab controls)
+function El:folder(text, defaultOpen)
+	local open = (defaultOpen == nil) and true or (defaultOpen == true)
+	self.n += 1
+	local holder = inst("Frame", {Size = UDim2.new(1, 0, 0, 0), AutomaticSize = Enum.AutomaticSize.Y, BackgroundTransparency = 1, LayoutOrder = self.n}, self.page)
+	inst("UIListLayout", {Padding = UDim.new(0, 6), SortOrder = Enum.SortOrder.LayoutOrder}, holder)
+	local hdr = card(inst("TextButton", {Text = "", AutoButtonColor = false, Size = UDim2.new(1, 0, 0, 40), BorderSizePixel = 0, LayoutOrder = 1}, holder))
+	pressable(hdr)
+	local dot = inst("Frame", {BackgroundColor3 = WHITE, BorderSizePixel = 0, AnchorPoint = Vector2.new(0, 0.5), Position = UDim2.new(0, 12, 0.5, 0), Size = UDim2.fromOffset(4, 16)}, hdr)
+	corner(dot, "pill")
+	local dotG = inst("UIGradient", {Rotation = 90, Color = ColorSequence.new(CLAY, ACCENT2)}, dot)
+	inst("TextLabel", {Text = text, FontFace = face(SEMI), TextSize = 13, BackgroundTransparency = 1, TextColor3 = TEXT, TextTruncate = Enum.TextTruncate.AtEnd,
+		Position = UDim2.fromOffset(24, 0), Size = UDim2.new(1, -110, 1, 0), TextXAlignment = Enum.TextXAlignment.Left}, hdr)
+	local countL = inst("TextLabel", {Text = "0 items", FontFace = face(MED), TextSize = 11, BackgroundTransparency = 1, TextColor3 = MUTED,
+		AnchorPoint = Vector2.new(1, 0.5), Position = UDim2.new(1, -32, 0.5, 0), Size = UDim2.fromOffset(58, 20), TextXAlignment = Enum.TextXAlignment.Right}, hdr)
+	local chevL = inst("TextLabel", {Text = open and "▾" or "▸", FontFace = face(SEMI), TextSize = 14, BackgroundTransparency = 1, TextColor3 = TEXT,
+		AnchorPoint = Vector2.new(1, 0.5), Position = UDim2.new(1, -12, 0.5, 0), Size = UDim2.fromOffset(16, 20), TextXAlignment = Enum.TextXAlignment.Right}, hdr)
+	local wrap = inst("Frame", {Size = UDim2.new(1, 0, 0, 0), AutomaticSize = Enum.AutomaticSize.Y, BackgroundTransparency = 1, LayoutOrder = 2, Visible = open}, holder)
+	local guide = inst("Frame", {BackgroundColor3 = WHITE, BorderSizePixel = 0, Position = UDim2.fromOffset(6, 4), Size = UDim2.new(0, 2, 1, -8), BackgroundTransparency = 0.45}, wrap)
+	corner(guide, "pill")
+	local guideG = inst("UIGradient", {Rotation = 90, Color = ColorSequence.new(CLAY, ACCENT2)}, guide)
+	onAccent(function()
+		local seq = ColorSequence.new(CLAY, ACCENT2)
+		if dotG.Parent then dotG.Color = seq end
+		if guideG.Parent then guideG.Color = seq end
+	end)
+	local body = inst("Frame", {Position = UDim2.fromOffset(14, 0), Size = UDim2.new(1, -14, 0, 0), AutomaticSize = Enum.AutomaticSize.Y, BackgroundTransparency = 1}, wrap)
+	inst("UIListLayout", {Padding = UDim.new(0, 6), SortOrder = Enum.SortOrder.LayoutOrder}, body)
+	local itemCount = 0
+	body.ChildAdded:Connect(function(ch)
+		if ch:IsA("GuiObject") then
+			itemCount += 1
+			countL.Text = itemCount == 1 and "1 item" or (itemCount .. " items")
+		end
+	end)
+	local function setOpen(v)
+		open = v and true or false
+		wrap.Visible = open
+		chevL.Text = open and "▾" or "▸"
+	end
+	hdr.MouseButton1Click:Connect(function() setOpen(not open) end)
+	return setmetatable({name = self.name, page = body, n = 0, setOpen = setOpen, isOpen = function() return open end}, {__index = El})
 end
 
 -- liquid glass switch; fills with the accent and glows when on. cb(on)
@@ -1209,9 +1361,9 @@ PF:button("Potato  (+ particles, lights, quality)", function() applyPreset("pota
 PF:button("Ultra Potato  (everything but decals)", function() applyPreset("ultra") end)
 PF:button("Restore Everything", function() applyPreset("off") end)
 
-PF:section("Fine tune")
+local fineFolder = PF:folder("Fine tune (per-effect)", false)
 for _, key in ipairs(order) do
-	tctl[key] = PF:toggle(G[key].label, false, function(on) setGroup(key, on) end)
+	tctl[key] = fineFolder:toggle(G[key].label, false, function(on) setGroup(key, on) end)
 end
 end, debug.traceback)
 if not okPerf then warn("[monimoni] performance module error: " .. tostring(errPerf)) end
@@ -1272,24 +1424,24 @@ lockCtl = Set:toggle("Speed Lock (loopws)", false, function(on) setLock(on) end)
 Set:slider("Speed Value", 1, 500, 1, ss.value, function(v) setSpeed(v) end)
 
 UI.nosave = true -- global appearance prefs persist in store.prefs across every game
-Set:section("Appearance")
-local themeCtl = Set:choice("Accent Theme", ACCENT_ORDER, function(name)
+local appFolder = Set:folder("Appearance", false)
+local themeCtl = appFolder:choice("Accent Theme", ACCENT_ORDER, function(name)
 	setAccent(name)
 	writeStore()
 end)
 themeCtl.set(accentName, true)
-Set:slider("Glass Transparency", 0, 0.5, 0.02, GLASS, function(v)
+appFolder:slider("Glass Transparency", 0, 0.5, 0.02, GLASS, function(v)
 	setGlass(v)
 	writeStore()
 end)
-Set:slider("UI Scale", 0.7, 1.35, 0.05, WS.userScale, function(v)
+appFolder:slider("UI Scale", 0.7, 1.35, 0.05, WS.userScale, function(v)
 	WS.userScale = v
 	if not WS.anim then fit.Scale = WS.fit * WS.userScale end
 	task.defer(clampWin)
 	store.prefs.scale = v
 	writeStore()
 end)
-Set:button("Center Window", function()
+appFolder:button("Center Window", function()
 	cancelWinTweens()
 	fit.Scale = WS.fit * WS.userScale
 	Shadow.ImageTransparency = 0.82
@@ -1297,6 +1449,14 @@ Set:button("Center Window", function()
 	WS.restPos = DEFAULT_POS
 	task.defer(clampWin)
 	H.notify("Window Centered", nil, 2)
+end)
+appFolder:button("Reset Window Size", function()
+	resetWinSize()
+	H.notify("Window Size Reset", nil, 2)
+end)
+appFolder:button("Reset ≡ Button", function()
+	resetTogPos()
+	H.notify("≡ Button Reset", nil, 2)
 end)
 UI.nosave = false
 
@@ -1308,6 +1468,38 @@ end)
 
 Set:section("Server")
 do
+	local startClock = os.clock()
+	local setSrvInfo = Set:label("loading server info...")
+	local function fmtUptime(sec)
+		sec = math.max(0, math.floor(sec))
+		local h = math.floor(sec / 3600)
+		local m = math.floor((sec % 3600) / 60)
+		local s = sec % 60
+		if h > 0 then return string.format("%dh %dm %ds", h, m, s) end
+		return string.format("%dm %ds", m, s)
+	end
+	local function refreshSrvInfo()
+		local count = #Players:GetPlayers()
+		local maxP = Players.MaxPlayers or 0
+		local jid = tostring(game.JobId or "")
+		local shortId = jid ~= "" and (jid:sub(1, 14) .. (#jid > 14 and "…" or "")) or "local"
+		setSrvInfo(string.format("Players <b>%d/%d</b> · Uptime <b>%s</b> · JobId <b>%s</b>", count, maxP, fmtUptime(os.clock() - startClock), shortId))
+	end
+	refreshSrvInfo()
+	conn(Players.PlayerAdded, refreshSrvInfo)
+	conn(Players.PlayerRemoving, function() task.defer(refreshSrvInfo) end)
+	H.loop(1, refreshSrvInfo)
+	Set:button("Copy Server JobId", function()
+		local jid = tostring(game.JobId or "")
+		if jid == "" then return H.notify("Copy JobId", "No JobId in this session", 2.5) end
+		if type(setclipboard) == "function" then
+			local ok = pcall(setclipboard, jid)
+			H.notify(ok and "JobId Copied" or "Copy Failed", jid, 2.5)
+		else
+			H.notify("Copy Not Supported", "Your executor lacks setclipboard", 3)
+		end
+	end)
+
 	local smallMax = math.clamp(math.floor(tonumber(store.prefs.smallMax) or 2), 1, 10)
 	local tried = shared.monimoniTriedServers
 	if type(tried) ~= "table" then tried = {} shared.monimoniTriedServers = tried end
