@@ -1307,38 +1307,128 @@ Set:button(TOUCH and "Panic (Disable All)" or "Panic (Disable All) · End key", 
 end)
 
 Set:section("Server")
-Set:button("Rejoin current server", function()
-	H.notify("Rejoining", "Reconnecting to current server...", 3)
-	if not pcall(TPS.TeleportToPlaceInstance, TPS, game.PlaceId, game.JobId, LP) then
-		pcall(TPS.Teleport, TPS, game.PlaceId, LP)
-	end
-end)
-Set:button("Server Hop", function()
-	H.notify("Server Hop", "Searching for another server...", 3)
-	local ok, raw = pcall(function()
-		return game:HttpGet("https://games.roblox.com/v1/games/" .. tostring(game.PlaceId) .. "/servers/Public?sortOrder=Asc&limit=100")
-	end)
-	if not ok or type(raw) ~= "string" then
-		return H.notify("Server Hop Failed", "Could not fetch server list", 3.5)
-	end
-	local okJ, data = pcall(function() return HttpS:JSONDecode(raw) end)
-	if not (okJ and type(data) == "table" and type(data.data) == "table") then
-		return H.notify("Server Hop Failed", "Invalid server list response", 3.5)
-	end
-	local candidates = {}
-	for _, s in ipairs(data.data) do
-		if type(s) == "table" and s.id and s.id ~= game.JobId and (tonumber(s.playing) or 0) < (tonumber(s.maxPlayers) or 0) then
-			candidates[#candidates + 1] = s
+do
+	local smallMax = math.clamp(math.floor(tonumber(store.prefs.smallMax) or 2), 1, 10)
+	local tried = shared.monimoniTriedServers
+	if type(tried) ~= "table" then tried = {} shared.monimoniTriedServers = tried end
+	local hopping, lastTryId = false, nil
+
+	conn(TPS.TeleportInitFailed, function(plr)
+		if plr == LP and hopping then
+			hopping = false
+			if lastTryId then tried[lastTryId] = os.clock() end
+			H.notify("Teleport Failed", "Server may be full or closed — try again", 3.5)
 		end
+	end)
+
+	local function hopServer(maxPlayersLimit)
+		if hopping then return H.notify("Server Hop", "Already searching/joining...", 2) end
+		hopping = true
+		H.notify(maxPlayersLimit and "Small Server Hop" or "Server Hop",
+			maxPlayersLimit and ("Looking for ≤ " .. maxPlayersLimit .. " player server...") or "Searching for another server...", 3)
+
+		task.spawn(function()
+			local order = maxPlayersLimit and "Asc" or "Desc"
+			local base = "https://games.roblox.com/v1/games/" .. tostring(game.PlaceId) .. "/servers/Public?sortOrder=" .. order .. "&excludeFullGames=true&limit=100"
+			local cursor, pages = nil, 0
+			local matches, smallest, smallestMax = {}, nil, nil
+			local now = os.clock()
+			for id, t in pairs(tried) do if now - t > 180 then tried[id] = nil end end
+
+			while H.alive and pages < 3 do
+				pages += 1
+				local url = cursor and (base .. "&cursor=" .. HttpS:UrlEncode(cursor)) or base
+				local ok, raw = pcall(function() return game:HttpGet(url) end)
+				if not H.alive then hopping = false return end
+				if not ok or type(raw) ~= "string" then
+					if pages == 1 then
+						hopping = false
+						return H.notify("Server Hop Failed", "Could not fetch server list", 3.5)
+					end
+					break
+				end
+				local okJ, data = pcall(function() return HttpS:JSONDecode(raw) end)
+				if not (okJ and type(data) == "table" and type(data.data) == "table") then
+					if pages == 1 then
+						hopping = false
+						return H.notify("Server Hop Failed", "Invalid server list response", 3.5)
+					end
+					break
+				end
+
+				for _, s in ipairs(data.data) do
+					if type(s) == "table" and s.id and s.id ~= game.JobId and not tried[s.id] then
+						local pl = tonumber(s.playing) or 0
+						local mp = tonumber(s.maxPlayers) or 0
+						if pl > 0 and pl < mp then
+							if not smallest or pl < smallest then smallest, smallestMax = pl, mp end
+							if not maxPlayersLimit or pl <= maxPlayersLimit then
+								matches[#matches + 1] = s
+							end
+						end
+					end
+				end
+
+				if #matches > 0 or not data.nextPageCursor or data.nextPageCursor == "" then break end
+				-- With Asc sortOrder, once the last entry exceeds maxPlayersLimit, later pages will only be larger
+				if maxPlayersLimit and #data.data > 0 then
+					local lastPl = tonumber(data.data[#data.data].playing) or 0
+					if lastPl > maxPlayersLimit then break end
+				end
+				cursor = data.nextPageCursor
+				task.wait(0.2)
+			end
+
+			if #matches == 0 then
+				hopping = false
+				if maxPlayersLimit and smallest then
+					return H.notify("Small Server Hop", string.format("No ≤%d player server open (smallest: %d/%d)", maxPlayersLimit, smallest, smallestMax or 0), 4)
+				end
+				return H.notify("Server Hop", "No open servers found right now", 3.5)
+			end
+
+			local pool = matches
+			if maxPlayersLimit then
+				-- Prefer the lowest player tier available (e.g. 1-2 players) and pick randomly within it
+				table.sort(matches, function(a, b) return (tonumber(a.playing) or 0) < (tonumber(b.playing) or 0) end)
+				local minPl = tonumber(matches[1].playing) or 0
+				pool = {}
+				for _, s in ipairs(matches) do
+					if (tonumber(s.playing) or 0) <= math.min(maxPlayersLimit, minPl + 1) then
+						pool[#pool + 1] = s
+					end
+				end
+			end
+
+			local pick = pool[math.random(1, #pool)]
+			lastTryId = pick.id
+			tried[pick.id] = os.clock()
+			H.notify(maxPlayersLimit and "Small Server Hop" or "Server Hop",
+				string.format("Joining server (%d/%d players)...", tonumber(pick.playing) or 0, tonumber(pick.maxPlayers) or 0), 3)
+			local okTp = pcall(TPS.TeleportToPlaceInstance, TPS, game.PlaceId, pick.id, LP)
+			if not okTp then
+				hopping = false
+				H.notify("Server Hop Failed", "Teleport request failed", 3.5)
+			end
+		end)
 	end
-	if #candidates == 0 then
-		return H.notify("Server Hop", "No open servers found right now", 3.5)
-	end
-	local pick = candidates[math.random(1, #candidates)]
-	H.notify("Server Hop", string.format("Joining server (%d/%d)...", pick.playing or 0, pick.maxPlayers or 0), 3)
-	local okTp = pcall(TPS.TeleportToPlaceInstance, TPS, game.PlaceId, pick.id, LP)
-	if not okTp then H.notify("Server Hop Failed", "Teleport request failed", 3.5) end
-end)
+
+	Set:button("Rejoin current server", function()
+		H.notify("Rejoining", "Reconnecting to current server...", 3)
+		if not pcall(TPS.TeleportToPlaceInstance, TPS, game.PlaceId, game.JobId, LP) then
+			pcall(TPS.Teleport, TPS, game.PlaceId, LP)
+		end
+	end)
+	Set:button("Server Hop", function() hopServer(nil) end)
+	UI.nosave = true
+	Set:slider("Small Hop Max Players", 1, 10, 1, smallMax, function(v)
+		smallMax = math.clamp(math.floor(v), 1, 10)
+		store.prefs.smallMax = smallMax
+		writeStore()
+	end)
+	UI.nosave = false
+	Set:button("Small Server Hop", function() hopServer(smallMax) end)
+end
 
 Set:section("Hub")
 do
